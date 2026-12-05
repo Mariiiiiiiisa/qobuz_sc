@@ -118,8 +118,6 @@ min_interval = 30
 3. 刷新页面，找到任意发往 `login` 的请求。
 
 4. 点击login在请求头里找到 `X-User-Auth-Token`，复制其值填入 `config.cfg`。
-   
-   ![](C:\Users\吴晨宇\AppData\Roaming\marktext\images\2026-11-15-21-10-34-image.png)
 
 ---
 
