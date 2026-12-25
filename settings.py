@@ -84,7 +84,9 @@ def load_settings(path='config.cfg'):
         'min_interval': min_interval,
         'mongodb_address': cfg['account'].get('mongodb_address', '').strip() or None,
         'user_auth_token': user_auth_token,
-        'another_user_auth_token': cfg['account'].get('another_user_auth_token', '').strip()
+        'another_user_auth_token': cfg['account'].get('another_user_auth_token', '').strip(),
+        'app_id': cfg['account'].get('app_id', '').strip(),
+        'secrets': cfg['account'].get('secrets', '').strip(),
     }
 
 

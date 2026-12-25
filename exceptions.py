@@ -109,10 +109,6 @@ class TrackDownloadError(QobuzError):
     pass
 
 
-# === 原始实现（保留备查） ===
-# class FavoriteError(Exception):
-#     pass
-# === 修改后 ===
 class FavoriteError(QobuzError):
     """收藏 / 取消收藏操作失败"""
     pass

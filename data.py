@@ -12,6 +12,7 @@ from settings import load_settings
 from exceptions import (
     ApiResponseError,
     AuthError,
+    ConfigError,
     HttpError,
     InvalidSecretError,
     NetworkError,
@@ -65,21 +66,24 @@ def check_response(response, endpoint):
 
 
 class DataGet:
-    def __init__(self, user_auth_token):
-        setting = load_settings()
-        self.email = setting['email']
-        self.password = setting['password']
-        self.format_id = setting['format_id']
-        # Bundle() 内部已经会把网络错误和解析错误转成 BundleFetchError / BundleParseError
-        self.bundle = Bundle()
-        self.app_id = self.bundle.get_app_id()
-        self.secrets = self.bundle.get_secrets()
-        self.profile = self.bundle.get_profile()
+    def __init__(self, model):
+        self.setting = load_settings()
+        self.model = model  # === 新增：记录模式，用于区分报错文案 / 是否需要抓取 bundle ===
+        self.email = self.setting['email']
+        self.password = self.setting['password']
+        self.format_id = self.setting['format_id']
+        self.bundle = Bundle() if model != 'b' else None
+        self.credentials_source = None  # === 新增：记录凭据来源（config / bundle），用于按来源给出报错提示 ===
+        self.app_id = None
+        self.secrets = None
+        self.profile = None
+        self.user_auth_token = None  # 由于技术原因，目前该对象只能手动获取
+        self.select_token(model)
         self.time_out = (10, 60)
         self.session = requests.session()
         self.api_port = 'https://www.qobuz.com/api.json/0.2/'
         self.sec = None  # secrets里面的参数还需要测试，这里先设None占位
-        self.user_auth_token = user_auth_token  # 由于技术原因，目前该对象只能手动获取
+
         # === 新增：file/url 解密需要 session/start 返回的 infos（HKDF 的 salt/info） ===
         self.session_infos = None
         self.session.headers.update(
@@ -93,6 +97,52 @@ class DataGet:
             }
         )  # 更新请求头
         self.cfg_setup()  # 筛选出有效secret
+
+    def select_token(self, model):
+        if model == 'a':
+            # === 新增：从模式 b 回退到模式 a 时 self.bundle 可能尚未创建 ===
+            if self.bundle is None:
+                self.bundle = Bundle()
+            self.user_auth_token = self.setting.get('user_auth_token')
+            self.app_id = self.bundle.get_app_id()
+            self.secrets = self.bundle.get_secrets()
+            self.profile = self.bundle.get_profile()
+            self.credentials_source = 'bundle'
+
+        elif model == 'b':
+            # token = self.setting.get('another_user_auth_token', '').strip()  # 原写法：值为 None 时 .strip() 报错
+            token = (self.setting.get('another_user_auth_token') or '').strip()
+            if token:
+                app_id = (self.setting.get('app_id') or '').strip()
+                secret = (self.setting.get('secrets') or '').strip()
+                if not app_id and not secret:
+                    self.user_auth_token = token
+                    if self.bundle is None:
+                        self.bundle = Bundle()
+                    self.app_id = self.bundle.get_app_id()
+                    self.secrets = self.bundle.get_secrets()
+                    self.profile = self.bundle.get_profile()
+                    self.credentials_source = 'bundle'
+                    return
+                if not app_id or not secret:
+                    missing = []
+                    if not app_id:
+                        missing.append('account.app_id')
+                    if not secret:
+                        missing.append('account.secrets')
+                    raise ConfigError(
+                        f'模式2 配置不完整：{"、".join(missing)}；'
+                        f'app_id 和 secrets 必须同时填写（两者都留空则回退使用 bundle.js 的网页凭据）'
+                    )
+                if not app_id.isdigit():
+                    raise ConfigError(f'config.cfg 字段非法：account.app_id={app_id!r}（应为纯数字的 Qobuz app_id）')
+                self.user_auth_token = token
+                self.app_id = str(app_id)
+                self.secrets = {'config': secret}
+                self.profile = 'qbz-1'
+                self.credentials_source = 'config'
+            if not token:
+                self.select_token(model='a')
 
     def api_call(self, endpoint, model, **kwargs):
         if endpoint == 'session/start':
@@ -110,7 +160,8 @@ class DataGet:
             self.session.headers.update({"Content-Type": "application/json;charset=UTF-8"})
             params = {
                 'album_id': kwargs.get('album_id'),
-                'offset': 0,
+                # 'offset': 0,  # 原始实现：固定从 0 开始，超过 limit 的曲目无法分页
+                'offset': kwargs.get('offset', 0),  # 修改后：支持传入分页偏移量
                 'limit': 150,
                 'extras': 'track_ids,albumsFromSameArtist'
             }
@@ -187,19 +238,6 @@ class DataGet:
             params = kwargs
             data = kwargs
         logging.info('开始请求，请求端口 %s', endpoint)
-
-        # === 原始实现（保留备查）：没有 timeout；用 raise_for_status 抛 requests.HTTPError；
-        # 不支持的 model 会静默返回 None；response.json() 解析失败时抛的是 requests 的 JSONDecodeError ===
-        # if model == 'post':
-        #     # 这里注意params和data的差异：params可以理解为在url这个头上做文章，而data是身体，传递的是表单数据
-        #     response = self.session.post(urljoin(self.api_port, endpoint), params=params, data=data)
-        #     response.raise_for_status()
-        #     return response.json()
-        # elif model == 'get':
-        #     response = self.session.get(urljoin(self.api_port, endpoint), params=params)
-        #     response.raise_for_status()
-        #     return response.json()
-        # === 修改后：网络错误 → NetworkError；状态码 → 具体异常；JSON 解析失败 → ApiResponseError ===
         try:
             if model == 'post':
                 # 这里注意params和data的差异：params可以理解为在url这个头上做文章，而data是身体，传递的是表单数据
@@ -251,7 +289,28 @@ class DataGet:
         return result
 
     def get_album_data(self, album_id):
-        return self.api_call(endpoint='album/get', model='get', album_id=album_id)
+        # === 原始实现（保留备查）：只取第一页（limit=150），曲目超过 150 首的专辑会漏歌 ===
+        # return self.api_call(endpoint='album/get', model='get', album_id=album_id)
+        # === 修改后：如果 tracks.total 大于已返回数量，自动按 offset 拉取剩余曲目并合并 ===
+        first_page = self.api_call(endpoint='album/get', model='get', album_id=album_id, offset=0)
+        tracks = (first_page or {}).get('tracks')
+        if not isinstance(tracks, dict) or not isinstance(tracks.get('items'), list):
+            return first_page
+        items = list(tracks['items'])
+        total = tracks.get('total')
+        offset = len(items)
+        while isinstance(total, int) and offset < total and items:
+            page_data = self.api_call(endpoint='album/get', model='get', album_id=album_id, offset=offset)
+            page_tracks = (page_data or {}).get('tracks') or {}
+            page_items = page_tracks.get('items') or []
+            if not page_items:
+                logging.warning('专辑 %s 分页返回为空，停止拉取（已获取 %d/%s 首）', album_id, len(items), total)
+                break
+            items.extend(page_items)
+            offset = len(items)
+        tracks['items'] = items
+        tracks['offset'] = 0
+        return first_page
 
     def get_meta_data(self, track_id):
         return self.api_call(endpoint='track/getList', model='post', track_id=track_id)
@@ -295,14 +354,35 @@ class DataGet:
         try:
             self.api_call(endpoint="session/start", model='post')
             return True
-        except (AuthError, HttpError):
-            # 401/403/400：这类响应对应的才是“这个 secret 不对”
-            logging.info('无效secret（session/start 被拒绝）')
-            return False
+        # === 原始实现（保留备查）：把 401/403（AuthError）和 400（HttpError）都当成 secret 无效 ===
+        # except (AuthError, HttpError):
+        #     # 401/403/400：这类响应对应的才是“这个 secret 不对”
+        #     logging.info('无效secret（session/start 被拒绝）')
+        #     return False
+        # === 修改后：400（HttpError）才是 request_sig/secret 错误；
+        # 401/403（AuthError）说明签名已经通过，只是账号 token 被拒绝（非会员账号、token 过期、
+        # token 与 app_id 不匹配等），不能据此判定 secret 无效，
+        # 否则非会员账号会把所有 secret 全部误判掉，导致程序无法继续执行 ===
+        except AuthError as exc:
+            logging.warning('session/start 签名已通过但账号鉴权失败，保留当前 secret：%s', exc)
+            return True
+        except HttpError as exc:
+            # === 修改后：只有 body 明确是 request_sig 校验失败的 400 才判定 secret 无效；
+            # 其它 400（例如账号状态 / 会员限制等原因）不能说明 secret 错误，保留当前 secret ===
+            # logging.info('无效secret（session/start 被拒绝：%s）', exc)
+            # return False
+            if 'signature' in str(exc).lower():
+                logging.info('无效secret（session/start 签名被拒绝：%s）', exc)
+                return False
+            logging.warning('session/start 返回非签名类 400，保留当前 secret：%s', exc)
+            return True
         except ApiResponseError as exc:
             # 返回的不是 JSON，通常是代理/风控返回了 HTML 拦截页，这种情况继续试其它 secret 也没用
-            logging.warning('session/start 返回内容异常：%s', exc)
-            return False
+            # === 原始实现（保留备查）：返回 False 会让上层误报为 InvalidSecretError，提示去改 bundle 正则 ===
+            # logging.warning('session/start 返回内容异常：%s', exc)
+            # return False
+            # === 修改后：非 JSON 属于响应/代理异常，直接上抛真实原因 ===
+            raise
         except (NetworkError, ServerError, RateLimitError):
             # 网络/服务端问题不能说明 secret 无效，继续遍历只会白白多发几次请求
             raise
@@ -338,6 +418,18 @@ class DataGet:
 
         if not valid:
             self.sec = None
+            # === 原始实现（保留备查）：不管模式 a 还是模式 b，都把失败归因到 bundle.js 结构变化 ===
+            # raise InvalidSecretError(
+            #     f'尝试了 {tried} 个 secret 全部无效：'
+            #     f'请先确认代理可用；若代理正常，说明 bundle.js 结构已变化，需要更新 bundle.py 里的正则'
+            # )
+            # === 修改后：按模式及凭据来源给出对应提示 ===
+            if self.model == 'b' and self.credentials_source == 'config':
+                raise InvalidSecretError(
+                    f'模式2 自定义凭据校验失败（尝试了 {tried} 个 secret）：session/start 被拒绝。'
+                    f'请确认 account.app_id、account.secrets 与 another_user_auth_token 是否配套，'
+                    f'以及 token 是否已过期'
+                )
             raise InvalidSecretError(
                 f'尝试了 {tried} 个 secret 全部无效：'
                 f'请先确认代理可用；若代理正常，说明 bundle.js 结构已变化，需要更新 bundle.py 里的正则'

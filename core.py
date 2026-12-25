@@ -57,17 +57,7 @@ class Core:
         self.min_interval = self.setting['min_interval']  # 休眠间隔
         self.downloader = Downloader()
         self.track_datas = dict()  # 负责存储音轨元数据，它的数据结构是{"cover": str, "album_title": str, "tracks": list, "album_id": str}
-        self.user_auth_token = self.token_select(model)
-        self.data_get = DataGet(user_auth_token=self.user_auth_token)
-
-    def token_select(self, model):  # 选择账号token
-        if model == 'a':
-            return self.setting.get('user_auth_token')
-        elif model == 'b':
-            if not self.setting.get('another_user_auth_token'):
-                raise AuthError('another_user_auth_token取值为空，请在config.cfg文件中补全该参数后重新运行此文件')
-            else:
-                return self.setting.get('another_user_auth_token')
+        self.data_get = DataGet(model=model)
 
     def wait_interval(self):
         now = time.time()
@@ -136,6 +126,8 @@ class Core:
             raise AlbumDataError(f'专辑缺少标题字段，album_id={self.track_datas.get("album_id")}')
         self.track_datas['album_title'] = title
 
+        # === 新增：先重置 genre，避免上一张专辑的流派残留到当前专辑 ===
+        self.track_datas['genre'] = None
         try:
             self.track_datas['genre'] = data.get('genres_list')[0]  # 类型
         except (IndexError, TypeError) as esc:
@@ -174,9 +166,6 @@ class Core:
 
 
 def run_download(core, model, **kwargs):
-    # === 原始实现（保留备查）：kwargs['total_track_data'] 缺失时抛的是裸 KeyError ===
-    # total_track_data = kwargs['total_track_data']
-    # === 修改后 ===
     total_track_data = kwargs.get('total_track_data')
     if total_track_data is None:
         raise ValueError('run_download 缺少 total_track_data 参数')
@@ -192,8 +181,6 @@ def run_download(core, model, **kwargs):
                 failed_tracks.append(track_data.get('track_id'))
             finally:
                 core.wait_interval()
-        # if failed_tracks:
-            # raise TrackDownloadError('部分曲目下载失败', failed_tracks=failed_tracks)  # 循环结束后收集起来作为异常抛给上层
         return failed_tracks  # 所以我放弃用异常传数据，因为可能会不读到这个fail_tracks
 
     elif model == 'track':  # 单曲下载模式
@@ -218,26 +205,6 @@ def run_download(core, model, **kwargs):
         return failed_tracks
 
     elif model == 'tracks':  # 下载一首或多首曲目
-        # === 原始实现（保留备查）：整个循环包在一个 try/except ValueError 里，
-        # 任何一个数字写错都要重新递归一次 run_download，输入错几次就多几层调用栈 ===
-        # try:
-        #     track_choice = kwargs['track_choice']
-        #     numbers = track_choice.split()  # 返回字符串列表
-        #     for number in numbers:
-        #         num = int(number)
-        #         if 0 < num <= length:
-        #             index = num - 1
-        #             logging.info(f"开始下载单曲{total_track_data[index]['track_title']}")
-        #             track_data = total_track_data[index]
-        #             call_download(core, track_data)
-        #             core.wait_interval()
-        #         else:
-        #             track_choice = input('输入值非法，请重新输入')
-        #             return run_download(core=core, model='tracks', total_track_data=total_track_data, track_choice=track_choice)
-        # except ValueError:
-        #     track_choice = input('输入值非法，请重新输入')
-        #     return run_download(core=core, model='tracks', total_track_data=total_track_data, track_choice=track_choice)
-        # === 修改后：逐个数字校验，非法输入就地重问 ===
         track_choice = kwargs.get('track_choice') or ''
         numbers = track_choice.split()  # 返回字符串列表
         if not numbers:
@@ -253,8 +220,9 @@ def run_download(core, model, **kwargs):
                 retext = ask_input('输入值非法，请重新输入（多首用空格隔开，直接回车取消）：')
                 if not retext.strip():
                     logging.info('已取消本次选曲')
-                    return
-                return run_download(core=core, model='tracks', total_track_data=total_track_data, track_choice=retext)
+                    # return  # 原始实现：返回 None，上层 failed_tracks + data_error_track 会报 TypeError
+                    return failed_tracks  # 修改后：取消时返回已收集到的失败列表（可能为空列表）
+                return failed_tracks + (run_download(core=core, model='tracks', total_track_data=total_track_data, track_choice=retext) or [])
             index = num - 1
             logging.info(f"开始下载单曲{total_track_data[index]['track_title']}")
             try:
@@ -263,15 +231,10 @@ def run_download(core, model, **kwargs):
                 failed_tracks.append(total_track_data[index]['track_id'])
             finally:
                 core.wait_interval()
-        # if failed_tracks:
-        #     raise TrackDownloadError('部分曲目下载失败', failed_tracks=failed_tracks)
         return failed_tracks
 
 
 def call_download(core, track_data):
-    # === 原始实现（保留备查）：track_data 为 None 时没有提示，直接 TypeError ===
-    # track_data['album_title'] = core.track_datas['album_title']
-    # === 修改后 ===
     if track_data is None:
         raise TrackDataError('要下载的曲目数据为空')
     track_data['album_title'] = core.track_datas['album_title']
@@ -286,14 +249,18 @@ def call_download(core, track_data):
             file_data = core.track_file_url(track_id=track_id, format_id=core.format_id)
             core.downloader.download_music(file_data=file_data, track_data=track_data)
             break
-        except (NetworkError, ServerError, DownloadError) as exc:
+        except (NetworkError, ServerError, DownloadError, RateLimitError) as exc:
             if attempt < _MAX_ATTEMPTS:
-                wait = 3 ** attempt + random.uniform(2, 5)
+                retry_after = getattr(exc, 'retry_after', None)
+                wait = retry_after if isinstance(retry_after, (int, float)) and retry_after > 0 else (3 ** attempt + random.uniform(2, 5))
                 logging.warning(f'第{attempt}次下载失败（{exc}），{wait:.1f} 秒后重试')
                 time.sleep(wait)
                 continue
             raise TrackDownloadError(f'第{attempt}次下载失败，已放弃该曲目：{exc}') from exc
-        except Exception as exc:  # 泛异常兜底
+        except QobuzError as exc:
+            # 401/403/404/其它 HTTP 或项目内业务错误：直接说明原因，不打印误导性的“代码 bug”栈
+            raise TrackDownloadError(f'下载失败（{type(exc).__name__}）：{exc}', track_id=track_id) from exc
+        except Exception as exc:  # 泛异常兜底（真正的未预期代码异常）
             logging.error('出现未知异常', exc_info=True)
             raise TrackDownloadError(f'出现未知异常{exc}') from exc
 
@@ -327,6 +294,7 @@ def meta_data(data):
     track_data['version'] = data.get('version')
 
     track_data['streamable'] = data.get('streamable')  # 返回布尔值，是否可流式下载
+    track_data['restrictions'] = data.get('restrictions')  # === 新增：供下载器判断是否存在音质降级限制 ===
 
     return track_data
 
@@ -339,10 +307,6 @@ def colored(text, color):  # 设置输出颜色
 
 
 def is_url(text):  # 检验输入是否为url字符串
-    # === 原始实现（保留备查）：text 为 None 时 URL_RE.match 抛 TypeError ===
-    # URL_RE = re.compile(...)
-    # return bool(URL_RE.match(text))
-    # === 修改后 ===
     if not isinstance(text, str):
         return False
     URL_RE = re.compile(
@@ -368,7 +332,10 @@ def call_core(core, album_data):
         except TrackDataError as exc:
             logging.error('数据异常，跳过该曲目 %s', exc)
             try:
-                data_error_track.append(track_items[index].get('id'))
+                error_track_id = track_items[index].get('id')
+                # data_error_track.append(track_items[index].get('id'))  # 原始实现：可能把 None 加进去，之后用 None 去创建收藏
+                if error_track_id is not None:  # 修改后：跳过无 id 的异常曲目
+                    data_error_track.append(error_track_id)
             except (ValueError, AttributeError):
                 raise TrackDataError('音轨id匹配失败，音轨数据异常')
             continue
@@ -382,9 +349,9 @@ def call_core(core, album_data):
 def main(text):
     if is_url(text):  # 判断为url，单独下载
         logging.info('开始单独下载')
-        core1 = Core(model='a')
-        album_data = core1.album_data(text)
-        total_track_data, data_error_track = call_core(core=core1, album_data=album_data)
+        core = Core(model='b')
+        album_data = core.album_data(text)
+        total_track_data, data_error_track = call_core(core=core, album_data=album_data)
         # 所有曲目都被跳过时，后面让用户输入曲目编号会得到空列表，提前拦住
         if not total_track_data:
             raise AlbumDataError('专辑里没有可用的曲目数据')
@@ -393,11 +360,11 @@ def main(text):
         )
         if not model_choice.strip():
             model = 'album'
-            failed_tracks = run_download(core1, model, total_track_data=total_track_data)
+            failed_tracks = run_download(core, model, total_track_data=total_track_data)
             total_failed_track = failed_tracks+data_error_track
             if total_failed_track:
                 for track_id in total_failed_track:
-                    core1.data_get.create_track(track_id=track_id)
+                    core.data_get.create_track(track_id=track_id)
                 logging.info('创建收藏成功')
             is_continue = ask_input('下载完成，是否继续下载。是请输入专辑链接，否则任意键退出')
             if is_url(is_continue.strip()):
@@ -406,11 +373,11 @@ def main(text):
                 logging.info('程序结束')
         else:
             model = 'tracks'
-            failed_tracks = run_download(core1, model, total_track_data=total_track_data, track_choice=model_choice)
+            failed_tracks = run_download(core, model, total_track_data=total_track_data, track_choice=model_choice)
             total_failed_track = failed_tracks+data_error_track
             if total_failed_track:
                 for track_id in total_failed_track:
-                    core1.data_get.create_track(track_id=track_id)
+                    core.data_get.create_track(track_id=track_id)
                 logging.info('创建收藏成功')
             is_continue = ask_input('下载完成，是否继续下载。是请输入专辑链接，否则任意键退出')
             if is_url(is_continue.strip()):
@@ -438,15 +405,20 @@ def main(text):
                 except QobuzError as exc:
                     logging.error('跳过专辑 %s：%s', album_id, exc)
                     continue
-                model = 'album'
-                failed_tracks = run_download(core1, model, total_track_data=total_track_data)
-                total_failed_track = failed_tracks+data_error_track
-                if total_failed_track:
-                    for track_id in total_failed_track:
-                        core1.data_get.create_track(track_id=track_id)
-                    logging.info('创建收藏成功')
-                core1.data_get.delete_album(album_id=album_id)  # 这里无论成功与否都要删除专辑，因为失败的曲目会被创建收藏
-                logging.info('删除专辑收藏成功')
+                try:
+                    model = 'album'
+                    failed_tracks = run_download(core1, model, total_track_data=total_track_data)
+                    total_failed_track = failed_tracks + data_error_track
+                    if total_failed_track:
+                        for track_id in total_failed_track:
+                            if track_id is not None:
+                                core1.data_get.create_track(track_id=track_id)
+                        logging.info('创建收藏成功')
+                    core1.data_get.delete_album(album_id=album_id)  # 这里无论成功与否都要删除专辑，因为失败的曲目会被创建收藏
+                    logging.info('删除专辑收藏成功')
+                except QobuzError as exc:
+                    logging.error('处理专辑 %s 后续流程失败，继续下一张：%s', album_id, exc)
+                    continue
         if tracks:
             try:
                 get_list = core1.data_get.get_track_list(tracks_id=tracks)
@@ -471,17 +443,21 @@ def main(text):
                     logging.error('跳过收藏单曲 %s：%s', track_data.get('id'), exc)
                     continue
                 model = 'track'
-                failed_tracks = run_download(core1, model, total_track_data=total_track_data, track_id=track_id)
-                if not failed_tracks:
-                    core1.data_get.delete_track(track_id=track_id)
-                    logging.info('删除收藏成功')  # 这里成功就删除收藏，失败就不管，收藏还在
+                try:
+                    failed_tracks = run_download(core1, model, total_track_data=total_track_data, track_id=track_id)
+                    if not failed_tracks:
+                        core1.data_get.delete_track(track_id=track_id)
+                        logging.info('删除收藏成功')  # 这里成功就删除收藏，失败就不管，收藏还在
+                except QobuzError as exc:
+                    logging.error('处理收藏单曲 %s 后续流程失败，继续下一首：%s', track_id, exc)
+                    continue
         else:
             logging.info('没有收藏曲目')
     elif text == '2':  # 判断为模式2，从其他账号读取收藏曲目
-        logging.info('开始抓取其他账号的收藏曲目')
-        core2 = Core(model='b')
-        favorite_data = core2.favorite_data()  # 拿到其他账号的收藏数据，这里返回的是dict对象
-        core1 = Core(model='a')
+        logging.info('开始抓取自有账号的收藏曲目')
+        core1 = Core(model='a')  # 自有账号
+        favorite_data = core1.favorite_data()  # 拿到自有账号的收藏数据，这里返回的是dict对象
+        core2 = Core(model='b')  # 其他会员账号
         try:
             albums = favorite_data.get('albums')  # 每个专辑的id列表
             tracks = favorite_data.get('tracks')  # 返回收藏单曲列表
@@ -491,25 +467,30 @@ def main(text):
             for album_id in albums:
                 # 单张专辑失败不应该影响后面的专辑，这里逐张兜住
                 try:
-                    core1.track_datas['album_id'] = album_id
-                    album_data = core1.data_get.get_album_data(album_id)
-                    total_track_data, data_error_track = call_core(core=core1, album_data=album_data)
+                    core2.track_datas['album_id'] = album_id
+                    album_data = core2.data_get.get_album_data(album_id)
+                    total_track_data, data_error_track = call_core(core=core2, album_data=album_data)
                     if not total_track_data:
                         continue
                 except QobuzError as exc:
                     logging.error('跳过专辑 %s：%s', album_id, exc)
                     continue
-                model = 'album'
-                failed_tracks = run_download(core1, model, total_track_data=total_track_data)
-                total_failed_track = failed_tracks+data_error_track
-                if total_failed_track:
-                    for track_id in total_failed_track:
-                        core2.data_get.create_track(track_id=track_id)
-                core2.data_get.delete_album(album_id=album_id)  # 这里无论成功与否都要删除专辑，因为失败的曲目会被创建收藏
-                logging.info('删除专辑收藏成功')
+                try:
+                    model = 'album'
+                    failed_tracks = run_download(core2, model, total_track_data=total_track_data)
+                    total_failed_track = failed_tracks + data_error_track
+                    if total_failed_track:
+                        for track_id in total_failed_track:
+                            if track_id is not None:
+                                core1.data_get.create_track(track_id=track_id)
+                    core1.data_get.delete_album(album_id=album_id)  # 这里无论成功与否都要删除专辑，因为失败的曲目会被创建收藏
+                    logging.info('删除专辑收藏成功')
+                except QobuzError as exc:
+                    logging.error('处理专辑 %s 后续流程失败，继续下一张：%s', album_id, exc)
+                    continue
         if tracks:
             try:
-                get_list = core1.data_get.get_track_list(tracks_id=tracks)
+                get_list = core2.data_get.get_track_list(tracks_id=tracks)
             except QobuzError as exc:
                 raise TrackDataError(f'获取收藏单曲的专辑信息失败：{exc}') from exc
             tracks_data = (get_list or {}).get('tracks')  # 获取所有音轨信息
@@ -521,20 +502,24 @@ def main(text):
                     album_id = album.get('id')
                     if not album_id:
                         raise TrackDataError(f'收藏单曲 {track_data.get("id")} 缺少所属专辑 id')
-                    core1.track_datas['album_id'] = album_id
+                    core2.track_datas['album_id'] = album_id
                     track_id = track_data.get('id')
-                    album_data = core1.data_get.get_album_data(album_id)
-                    total_track_data = call_core(core=core1, album_data=album_data)[0]
+                    album_data = core2.data_get.get_album_data(album_id)
+                    total_track_data = call_core(core=core2, album_data=album_data)[0]
                     if not total_track_data:
                         continue
                 except QobuzError as exc:
                     logging.error('跳过收藏单曲 %s：%s', track_data.get('id'), exc)
                     continue
                 model = 'track'
-                failed_tracks = run_download(core1, model, total_track_data=total_track_data, track_id=track_id)
-                if not failed_tracks:
-                    core2.data_get.delete_track(track_id=track_id)
-                    logging.info('删除收藏成功')  # 这里成功就删除收藏，失败就不管，收藏还在
+                try:
+                    failed_tracks = run_download(core2, model, total_track_data=total_track_data, track_id=track_id)
+                    if not failed_tracks:
+                        core1.data_get.delete_track(track_id=track_id)
+                        logging.info('删除收藏成功')  # 这里成功就删除收藏，失败就不管，收藏还在
+                except QobuzError as exc:
+                    logging.error('处理收藏单曲 %s 后续流程失败，继续下一首：%s', track_id, exc)
+                    continue
         else:
             logging.info('没有收藏曲目')
     else:
@@ -566,9 +551,4 @@ def run():
 
 
 if __name__ == '__main__':
-    # === 原始实现（保留备查）：异常一路往上抛，用户看到的是 traceback ===
-    # main(input(
-    #     '如果要单独下载，请输入URL；\n如果要下载收藏曲目，请输入1；\n'
-    # ))
-    # === 修改后 ===
     sys.exit(run())
